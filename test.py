@@ -14,23 +14,15 @@
 
 import logging
 import math
-import re
 import os
-from dataclasses import dataclass, field
-from typing import Dict, Optional, Sequence
+import re
 
 import torch
 import transformers
 from torch.nn import functional as F
-import json
-
-from peft import PeftModel, LoraConfig, TaskType, get_peft_model
-from peft import PeftModel
+from peft import LoraConfig, TaskType
 from datasets import load_dataset, concatenate_datasets
-from accelerate.utils import set_seed
 from safetensors.torch import load_file
-
-import numpy as np
 
 from src.model import (
     CSD,
@@ -39,329 +31,314 @@ from src.model import (
     TrainingArguments,
 )
 
-do_print = True
-
+do_print = False
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-print(device)
 
-def evaluation(model_args, data_args, training_args):
-    if model_args.lora_init:
-        task_type = TaskType.CAUSAL_LM
-        if any(name in model_args.model_name_or_path.lower() for name in ["llama", "mistral", "falcon", "qwen"]):
-            target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj", "gate_proj"]
-        elif any(name in model_args.model_name_or_path.lower() for name in ["phi"]):
-            target_modules = ["q_proj", "k_proj", "v_proj", "dense", "fc1", "fc2"]
-        elif any(name in model_args.model_name_or_path.lower() for name in ["gpt2"]):
-            target_modules = ["c_attn", "c_proj", 'c_fc']
-        else:
-            raise ValueError(f"Only support LLAMA, Mistral, Falcon, Phi-2, but got {model_args.model_name_or_path}.")
-        lora_config = LoraConfig(
-            task_type=task_type,
-            inference_mode=False,
-            r=model_args.lora_r,
-            lora_alpha=model_args.lora_alpha,
-            lora_dropout=0.1,
-            target_modules=target_modules,
-            init_lora_weights=True,
-        )
+
+def build_lora_config(model_args: ModelArguments) -> LoraConfig:
+    name_lower = model_args.model_name_or_path.lower()
+    if any(n in name_lower for n in ["llama", "mistral", "falcon", "qwen"]):
+        target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj", "gate_proj"]
+    elif "phi" in name_lower:
+        target_modules = ["q_proj", "k_proj", "v_proj", "dense", "fc1", "fc2"]
+    elif "gpt2" in name_lower:
+        target_modules = ["c_attn", "c_proj", "c_fc"]
     else:
-        raise NotImplementedError
-    
-    model = CSD(model_args, training_args, lora_config)  # builds the +4 vocab, so the checkpoint shapes match
-    #if "llama" in model_args.model_name_or_path:
-    #    model.codi.resize_token_embeddings(128261)
-    try:
-        state_dict = load_file(os.path.join(model_args.ckpt_dir, "model.safetensors"))
-    except Exception:
-        state_dict = torch.load(os.path.join(model_args.ckpt_dir, "pytorch_model.bin"))
-    
-    # new_state_dict = { k.replace("coconut", "codi"): v for k, v in state_dict.items() }
-    # torch.save(new_state_dict, "/scratch/prj/inf_multimodal_qa/scratch_tmp/transfer/pytorch_model.bin")
+        raise ValueError(f"Unsupported model: {model_args.model_name_or_path}")
+
+    return LoraConfig(
+        task_type=TaskType.CAUSAL_LM,
+        inference_mode=True,
+        r=model_args.lora_r,
+        lora_alpha=model_args.lora_alpha,
+        lora_dropout=model_args.lora_dropout,
+        target_modules=target_modules,
+        fan_in_fan_out=("gpt2" in name_lower),
+        init_lora_weights=True,
+    )
+
+
+def load_eval_model_and_data(model_args, data_args, training_args):
+    model_args.train = False
+    lora_config = build_lora_config(model_args) if (training_args.use_lora and model_args.lora_init) else None
+    model = CSD(model_args, training_args, lora_config)
+
+    safetensors_path = os.path.join(model_args.ckpt_dir, "model.safetensors")
+    bin_path = os.path.join(model_args.ckpt_dir, "pytorch_model.bin")
+    if os.path.exists(safetensors_path):
+        state_dict = load_file(safetensors_path)
+    else:
+        state_dict = torch.load(bin_path, map_location="cpu", weights_only=True)
+
     model.load_state_dict(state_dict, strict=False)
     model.codi.tie_weights()
-    
-    tokenizer_path = model_args.model_name_or_path 
+
+    eval_dtype = torch.bfloat16 if training_args.bf16 else torch.float16
+    model = model.to(device=device, dtype=eval_dtype)
+    model.eval()
+
     tokenizer = transformers.AutoTokenizer.from_pretrained(
-        tokenizer_path,
+        model_args.model_name_or_path,
         token=model_args.token,
         model_max_length=training_args.model_max_length,
         padding_side="left",
-        use_fast=False,
+        use_fast=True,
     )
-
     if tokenizer.pad_token_id is None:
-        tokenizer.add_special_tokens({'pad_token': '[PAD]'})
+        tokenizer.add_special_tokens({"pad_token": "[PAD]"})
         tokenizer.pad_token_id = model.pad_token_id
-        if tokenizer.pad_token_id is None: # error handling
-            tokenizer.pad_token_id = tokenizer.convert_tokens_to_ids('[PAD]')
 
-    device = "cuda"
-    model = model.to('cuda')
-    model.to(torch.float16)  # T4 has no bf16
-
-    ######################
-    #      dataset       #
-    ######################
     logging.warning("Downloading Data")
     question_name = "question"
     answer_name = "answer"
-    if "gsm-hard" == data_args.data_name:
-        dataset = load_dataset("juyoung-trl/gsm-hard")
-        test_set = dataset['train']
-        question_name = "instruction"
-        answer_name = "response"
-    elif "multi-arith" == data_args.data_name:
-        dataset = load_dataset("ChilleD/MultiArith")
-        test_set = dataset['test']
+    if data_args.data_name == "gsm-hard":
+        test_set = load_dataset("juyoung-trl/gsm-hard")["train"]
+        question_name, answer_name = "instruction", "response"
+    elif data_args.data_name == "multi-arith":
+        test_set = load_dataset("ChilleD/MultiArith")["test"]
         answer_name = "final_ans"
-    elif "svamp" == data_args.data_name:
-        dataset = load_dataset("ChilleD/SVAMP")
-        test_set = concatenate_datasets([dataset["train"], dataset["test"]])
-        question_name = "question_concat"
-        answer_name = "Answer"
-    elif "commonsense" == data_args.data_name:
-        dataset = load_dataset("zen-E/CommonsenseQA-GPT4omini")
-        test_set = dataset['validation']
-    elif "gsm8k" == data_args.data_name:
-        dataset = load_dataset("gsm8k", "main")
-        test_set = dataset['test']
+    elif data_args.data_name == "svamp":
+        ds = load_dataset("ChilleD/SVAMP")
+        test_set = concatenate_datasets([ds["train"], ds["test"]])
+        question_name, answer_name = "question_concat", "Answer"
+    elif data_args.data_name == "commonsense":
+        test_set = load_dataset("zen-E/CommonsenseQA-GPT4omini")["validation"]
+    elif data_args.data_name == "gsm8k":
+        test_set = load_dataset("gsm8k", "main")["test"]
     else:
-        raise NotImplementedError
+        raise NotImplementedError(f"Unsupported dataset: {data_args.data_name}")
 
-    logging.warning("Formatting inputs...")
-    question = [f"{example[question_name].strip().replace('  ', ' ')}" for example in test_set]
-    answer = []
-
-    # get numerical answer
+    questions = [example[question_name].strip().replace("  ", " ") for example in test_set]
+    answers = []
     for example in test_set:
-        example = example[answer_name]
-        if isinstance(example, bool):
-            answer.append(example)
-            continue
-        if example in ["True", "False"]:
-            if example == "True":
-                ans = True
-            else:
-                ans = False
-            answer.append(ans)
-            continue
-        if example in "ABCDE":
-            answer.append(example)
-            continue
-        if "####" in example:
-            ans = example.split('####')[-1]
+        val = example[answer_name]
+        if isinstance(val, bool):
+            answers.append(val)
+        elif val in ("True", "False"):
+            answers.append(val == "True")
+        elif isinstance(val, str) and val in "ABCDE" and len(val) == 1:
+            answers.append(val)
         else:
-            ans = example
-        ans = ans.replace(',', '')  # handle numbers like 2,000
-        try:
-            ans = float(ans)
-        except ValueError:
-            ans = float("inf")
-        answer.append(ans)
+            ans = val.split("####")[-1] if "####" in str(val) else str(val)
+            ans = ans.replace(",", "")
+            try:
+                answers.append(float(ans))
+            except ValueError:
+                answers.append(float("inf"))
 
-    logging.warning("Tokenizing inputs...")
-    eval_step = math.ceil(len(question)/data_args.batch_size)
-    logging.warning(f"Total example: {len(question)} | eval batch size: {data_args.batch_size}"
-                    f"eval steps: {eval_step}")
-    
-    question_data = []
-    for i in range(eval_step):
-        if i < eval_step - 1:
-            batch = tokenizer(
-                question[i*data_args.batch_size: (i+1)*data_args.batch_size],
-                return_tensors="pt",
-                padding="longest",
-            )
-        else:
-            batch = tokenizer(
-                question[i*data_args.batch_size:],
-                return_tensors="pt",
-                padding="longest",
-            )
-        
-        if training_args.remove_eos:
-            bot_tensor = torch.tensor([model.bot_id], dtype=torch.long).expand(batch["input_ids"].size(0), 1)
-        else:
-            bot_tensor = torch.tensor([tokenizer.eos_token_id, model.bot_id], dtype=torch.long).expand(batch["input_ids"].size(0), 2)
+    # Sort by length to minimize left-padding waste, keeping original index map
+    order = sorted(range(len(questions)), key=lambda idx: len(questions[idx]))
+    sorted_questions = [questions[i] for i in order]
+
+    eval_steps = math.ceil(len(sorted_questions) / data_args.batch_size)
+    logging.warning(
+        f"Total examples: {len(questions)} | eval batch size: {data_args.batch_size} | eval steps: {eval_steps}"
+    )
+
+    batches = []
+    bot_ids = [model.bot_id] if training_args.remove_eos else [tokenizer.eos_token_id, model.bot_id]
+    bot_base = torch.tensor(bot_ids, dtype=torch.long)
+
+    for i in range(eval_steps):
+        chunk = sorted_questions[i * data_args.batch_size : (i + 1) * data_args.batch_size]
+        batch = tokenizer(chunk, return_tensors="pt", padding="longest")
+        bs = batch["input_ids"].size(0)
+        bot_tensor = bot_base.unsqueeze(0).expand(bs, -1)
         batch["input_ids"] = torch.cat((batch["input_ids"], bot_tensor), dim=1)
         batch["attention_mask"] = torch.cat((batch["attention_mask"], torch.ones_like(bot_tensor)), dim=1)
-        batch['input_len'] = len(batch['input_ids'][0])
-        question_data.append(batch.to(device))
+        batches.append(batch)
 
-    model.eval()
+    return model, tokenizer, questions, answers, order, batches
+
+
+@torch.inference_mode()
+def run_eval_pass(model, tokenizer, questions, answers, order, batches, data_args, training_args):
     gen_kwargs = {
         "max_new_tokens": 256,
-        "temperature":0.1,
+        "temperature": 0.1,
         "top_k": 40,
         "top_p": 0.95,
-        "do_sample": True,
     }
 
-    ans_pred_list = []
-    ans_pred_list_accu_at_n_passes = []
-    attention_map_weights = []
-    attention_to_latents_against_len_sum = []
-    attention_to_latents_against_len_count = []
-    #set_seed(42)
-    gating_probs_sums = None
-    len_cot = []
-    model.eval()
-    attn_to_latent_list = []
-    
-    for step, batch in enumerate(question_data):
-        batch_size = batch["input_ids"].size(0)
-        with torch.no_grad():
-            # encode the question
-            past_key_values = None
-            outputs = model.codi(input_ids=batch["input_ids"], use_cache=True, output_hidden_states=True, past_key_values=past_key_values, attention_mask=batch["attention_mask"])
-            past_key_values = outputs.past_key_values
-            latent_embd = outputs.hidden_states[-1][:, -1, :].unsqueeze(1)
+    eot_ids = [model.eot_id] if training_args.remove_eos else [model.eot_id, tokenizer.eos_token_id]
+    eot_base_emb = model.embd(torch.tensor(eot_ids, dtype=torch.long, device=device)).unsqueeze(0)
 
+    sorted_preds = []
+    sorted_decoded = []
+    len_cot = []
+    inf_latent_iterations = training_args.inf_latent_iterations
+    mask_pads = training_args.mask_latent_pads or training_args.fix_attn_mask
+
+    for batch_cpu in batches:
+        input_ids = batch_cpu["input_ids"].to(device, non_blocking=True)
+        attn_mask = batch_cpu["attention_mask"].to(device, non_blocking=True)
+        bs, enc_len = input_ids.shape
+
+        # 1. Encode question (backbone only)
+        enc_out = model.backbone(
+            input_ids=input_ids,
+            attention_mask=attn_mask,
+            use_cache=True,
+            output_hidden_states=False,
+        )
+        past_key_values = enc_out.past_key_values
+        latent_embd = enc_out.last_hidden_state[:, -1:, :]
+        if training_args.use_prj:
+            latent_embd = model.prj(latent_embd)
+
+        # 2. Latent reasoning loop (backbone only)
+        full_latent_mask = None
+        if training_args.mask_latent_pads and inf_latent_iterations > 0:
+            full_latent_mask = torch.cat(
+                [attn_mask, torch.ones((bs, inf_latent_iterations), dtype=attn_mask.dtype, device=device)],
+                dim=1,
+            )
+
+        for i in range(inf_latent_iterations):
+            latent_mask = full_latent_mask[:, : enc_len + i + 1] if full_latent_mask is not None else None
+            lat_out = model.backbone(
+                inputs_embeds=latent_embd,
+                past_key_values=past_key_values,
+                attention_mask=latent_mask,
+                use_cache=True,
+                output_hidden_states=False,
+            )
+            past_key_values = lat_out.past_key_values
+            latent_embd = lat_out.last_hidden_state[:, -1:, :]
             if training_args.use_prj:
                 latent_embd = model.prj(latent_embd)
-            
-            inf_latent_iterations = training_args.inf_latent_iterations
-            for i in range(inf_latent_iterations):
-                # decode the latent embeddings
-                latent_mask = None                                   # CODI: no mask, so latents also attend to the left pads
-                if training_args.mask_latent_pads:
-                    latent_mask = torch.cat([batch["attention_mask"],  # question (+eos, bot), 0 on left pads
-                                             torch.ones_like(batch["attention_mask"][:, :1]).expand(-1, i + 1)], dim=1)  # latents 0..i
-                outputs = model.codi(inputs_embeds=latent_embd, use_cache=True, output_hidden_states=True, past_key_values=past_key_values, attention_mask=latent_mask)
-                past_key_values = outputs.past_key_values
-                latent_embd = outputs.hidden_states[-1][:, -1, :].unsqueeze(1)
-                
-                if training_args.use_prj:
-                    latent_embd = model.prj(latent_embd)
 
-            if training_args.remove_eos:
-                eot_emb = model.get_embd(model.codi, model.model_name)(torch.tensor([model.eot_id], dtype=torch.long, device='cuda')).unsqueeze(0).to(device)
+        # 3. Autoregressive answer decoding (vectorized, 1 GPU->CPU transfer per batch)
+        cur_emb = eot_base_emb.expand(bs, -1, -1)
+        finished = torch.zeros(bs, dtype=torch.bool, device=device)
+        generated = []
+
+        # Pre-allocate decoder attention mask if masking question left-pads
+        dec_full_mask = None
+        if mask_pads:
+            max_total = enc_len + inf_latent_iterations + cur_emb.size(1) + gen_kwargs["max_new_tokens"]
+            dec_full_mask = torch.ones((bs, max_total), dtype=attn_mask.dtype, device=device)
+            dec_full_mask[:, :enc_len] = attn_mask
+            cur_len = enc_len + inf_latent_iterations
+
+        for _ in range(gen_kwargs["max_new_tokens"]):
+            step_mask = None
+            if dec_full_mask is not None:
+                cur_len += cur_emb.size(1)
+                step_mask = dec_full_mask[:, :cur_len]
+
+            out = model.codi(
+                inputs_embeds=cur_emb,
+                attention_mask=step_mask,
+                past_key_values=past_key_values,
+                use_cache=True,
+                output_hidden_states=False,
+                output_attentions=False,
+            )
+            past_key_values = out.past_key_values
+            logits = out.logits[:, -1, : model.pad_token_id].float()
+
+            if training_args.greedy:
+                next_token_ids = logits.argmax(dim=-1)
             else:
-                eot_emb = model.get_embd(model.codi, model.model_name)(torch.tensor([model.eot_id, tokenizer.eos_token_id], dtype=torch.long, device='cuda')).unsqueeze(0).to(device)
-            
-            eot_emb = eot_emb.expand(batch["input_ids"].size(0), -1, -1)
+                logits = logits / gen_kwargs["temperature"]
+                if gen_kwargs["top_k"] > 1:
+                    min_top_k = torch.topk(logits, gen_kwargs["top_k"], dim=-1).values[:, -1:]
+                    logits.masked_fill_(logits < min_top_k, -float("inf"))
+                if gen_kwargs["top_p"] < 1.0:
+                    sorted_logits, sorted_indices = torch.sort(logits, descending=True, dim=-1)
+                    cum_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
+                    to_remove = cum_probs > gen_kwargs["top_p"]
+                    to_remove = to_remove.roll(1, dims=-1)
+                    to_remove[:, 0] = False
+                    remove_mask = torch.zeros_like(to_remove).scatter_(1, sorted_indices, to_remove)
+                    logits.masked_fill_(remove_mask, -float("inf"))
+                probs = F.softmax(logits, dim=-1)
+                next_token_ids = torch.multinomial(probs, num_samples=1).squeeze(-1)
 
-            output = eot_emb
-            
-            seq_len = 0
-            finished = torch.zeros(batch_size, dtype=torch.bool, device="cuda")  # Track EOS for each sequence
-            pred_tokens = [[] for _ in range(batch_size)]
-            for i in range(gen_kwargs["max_new_tokens"]):
-                seq_len += 1
+            next_token_ids = torch.where(finished, model.pad_token_id, next_token_ids)
+            generated.append(next_token_ids)
+            finished |= next_token_ids == tokenizer.eos_token_id
 
-                out = model.codi(
-                        inputs_embeds=output,
-                        output_hidden_states=False,
-                        attention_mask=None,
-                        use_cache=True,
-                        output_attentions=False,
-                        past_key_values=past_key_values
-                    )
-                past_key_values = out.past_key_values
-                logits = out.logits[:, -1, :model.pad_token_id]  # keep only GPT-2's own 50257 tokens: never sample pad/bot/eot/eost
+            if finished.all():
+                break
 
-                # implement the sampling process
-                if training_args.greedy:
-                    next_token_ids = torch.argmax(logits, dim=-1).squeeze(-1)
-                else:
-                    logits /= gen_kwargs["temperature"]
-                    if gen_kwargs["top_k"] > 1:
-                        top_k_values, _ = torch.topk(logits, gen_kwargs["top_k"], dim=-1)
-                        min_top_k_value = top_k_values[:, -1].unsqueeze(-1)
-                        logits[logits < min_top_k_value] = -float("inf")
+            cur_emb = model.embd(next_token_ids).unsqueeze(1)
 
-                    if gen_kwargs["top_p"] < 1.0:
-                        sorted_logit, sorted_indices = torch.sort(logits, descending=True, dim=-1)
-                        cumulative_probs = torch.cumsum(F.softmax(sorted_logit, dim=-1), dim=-1)
-
-                        sorted_indices_to_remove = cumulative_probs > gen_kwargs["top_p"]
-                        if sorted_indices_to_remove.any():
-                            sorted_indices_to_remove = sorted_indices_to_remove.roll(1, dims=-1)
-                            sorted_indices_to_remove[:, 0] = False
-
-                        for b in range(logits.size(0)):
-                            logits[b, sorted_indices[b, sorted_indices_to_remove[b]]] = -float("inf")
-                    
-                    probs = F.softmax(logits, dim=-1)
-                    next_token_ids = torch.multinomial(probs, num_samples=1).squeeze(-1)
-
-                # Handle EOS for each sequence
-                for b in range(batch_size):
-                    if not finished[b]:
-                        pred_tokens[b].append(next_token_ids[b].item())
-                        if next_token_ids[b] == tokenizer.eos_token_id:
-                            finished[b] = True
-
-                # Break if all sequences have finished
-                if finished.all():
+        batch_tokens = torch.stack(generated, dim=1).cpu().tolist()
+        for seq in batch_tokens:
+            # Trim at first pad or eos
+            trimmed = []
+            for tok in seq:
+                if tok == model.pad_token_id:
                     break
+                trimmed.append(tok)
+                if tok == tokenizer.eos_token_id:
+                    break
+            len_cot.append(len(trimmed))
+            decoded = tokenizer.decode(trimmed, skip_special_tokens=True)
+            sorted_decoded.append(decoded)
+            sorted_preds.append(extract_answer_number(decoded, data_args.data_name))
 
-                #output = model.codi.get_base_model().transformer.wte(next_token_ids).unsqueeze(1).to(device)
-                output = model.get_embd(model.codi, model.model_name)(next_token_ids).unsqueeze(1).to(device)
+    # Restore original dataset order
+    preds = [None] * len(questions)
+    decoded_all = [None] * len(questions)
+    for sorted_idx, orig_idx in enumerate(order):
+        preds[orig_idx] = sorted_preds[sorted_idx]
+        decoded_all[orig_idx] = sorted_decoded[sorted_idx]
 
-            for mini_step, pred_token in enumerate(pred_tokens):
-                len_cot.append(len(pred_token))
-                decoded_pred = tokenizer.decode(pred_token, skip_special_tokens=True)
-                # Extract the numbers in sentences 
-                if do_print:
-                    print(f"Question {step*data_args.batch_size+mini_step} Starts...")
-                    print(f"Q: {question[step*data_args.batch_size+mini_step]}")
-                    print(decoded_pred)
-                    print(f"Question {step*data_args.batch_size+mini_step} Ends")
-                    print(f"Prediction={extract_answer_number(decoded_pred)}; Groundtruth={answer[step*data_args.batch_size+mini_step]}")
-                    print("")
-                ans_pred_list.append(extract_answer_number(decoded_pred))
-      
-    accuracy = compute_accuracy(answer, ans_pred_list)
+    if do_print:
+        for idx in range(len(questions)):
+            print(f"Question {idx} Starts...")
+            print(f"Q: {questions[idx]}")
+            print(decoded_all[idx])
+            print(f"Prediction={preds[idx]}; Groundtruth={answers[idx]}\n")
 
-    print(f"adapter: {model_args.adapter_name_or_path} | GSM8K test accuracy: {100*accuracy:.2f}% | ")
-    print(f"average length of COT: {sum(len_cot)/len(len_cot)}")
+    accuracy = compute_accuracy(answers, preds)
+    print(f"adapter: {model_args.adapter_name_or_path} | {data_args.data_name} test accuracy: {100 * accuracy:.2f}%")
+    print(f"average length of COT: {sum(len_cot) / len(len_cot):.2f}")
+    return 100.0 * accuracy
 
-    return 100*accuracy
 
-def extract_answer_number(sentence: str) -> float:
-    sentence = sentence.replace(',', '')
-    pred = [s for s in re.findall(r'-?\d+\.?\d*', sentence)]
+def extract_answer_number(sentence: str, data_name: str):
+    sentence = sentence.replace(",", "")
+    pred = re.findall(r"-?\d+\.?\d*", sentence)
     if not pred:
-        if "commonsense" in data_args.data_name:
-            pred = sentence.split("The answer is:")[-1].strip()
-            if pred[0] not in "ABCDE":
-                return "C" 
-            return pred[0]
-        elif "strategy" in data_args.data_name or "prontoqa" in data_args.data_name.lower():
+        if "commonsense" in data_name:
+            ans = sentence.split("The answer is:")[-1].strip()
+            return ans[0] if ans and ans[0] in "ABCDE" else "C"
+        if "strategy" in data_name or "prontoqa" in data_name.lower():
             if "True" in sentence:
                 return True
-            elif "False" in sentence:
+            if "False" in sentence:
                 return False
-            else:
-                raise ValueError
-        return float('inf')
-
-    # use the last number as the answer
-    pred_answer = float(pred[-1])
-
-    return pred_answer
+            raise ValueError(f"Could not parse boolean answer from: {sentence}")
+        return float("inf")
+    return float(pred[-1])
 
 
-def compute_accuracy(gold: list, pred: list):
+def compute_accuracy(gold: list, pred: list) -> float:
     acc = 0.0
     for p, g in zip(pred, gold):
         if isinstance(p, list):
             if g in p:
                 acc += 1
-        else:
-            if p == g:
-                acc += 1
-
+        elif p == g:
+            acc += 1
     return acc / len(gold)
 
 
 if __name__ == "__main__":
+    print(device)
     parser = transformers.HfArgumentParser((ModelArguments, DataArguments, TrainingArguments))
     model_args, data_args, training_args = parser.parse_args_into_dataclasses()
 
+    model, tokenizer, questions, answers, order, batches = load_eval_model_and_data(
+        model_args, data_args, training_args
+    )
+
     accu_list = []
-    for i in range(training_args.inf_num_iterations):
-        accu = evaluation(model_args, data_args, training_args)
+    for _ in range(training_args.inf_num_iterations):
+        accu = run_eval_pass(model, tokenizer, questions, answers, order, batches, data_args, training_args)
         accu_list.append(accu)
-    print(f"Average accuracy over {training_args.inf_num_iterations} sampling: {sum(accu_list)/len(accu_list)}")
+    print(f"Average accuracy over {training_args.inf_num_iterations} sampling: {sum(accu_list) / len(accu_list):.2f}%")

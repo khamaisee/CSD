@@ -1,25 +1,18 @@
 import transformers
-from transformers import AutoModelForCausalLM, AutoTokenizer, AutoConfig, GPTNeoXForCausalLM
-import os
+from transformers import AutoModelForCausalLM
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import random
 from dataclasses import dataclass, field
 from typing import Optional
-from peft import (
-    get_peft_model,
-    PeftModel,
-    PeftConfig
-)
-from torch.nn.functional import gelu
-import math
+from peft import get_peft_model
 from safetensors.torch import load_file
-from transformers.modeling_outputs import ModelOutput
-import random
-import copy
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+try:
+    from transformers.cache_utils import Cache, DynamicCache
+except ImportError:
+    Cache = None
+    DynamicCache = None
 
 
 @dataclass
@@ -31,9 +24,7 @@ class ModelArguments:
     full_precision: bool = field(default=True, metadata={"help": "whether use int4 for the base model"})
     train: bool = field(
         default=True,
-        metadata={
-            "help": "if true, the model ckpt will be initialized for training; else, it's for inference"
-        },
+        metadata={"help": "if true, the model ckpt will be initialized for training; else, it's for inference"},
     )
     lora_init: bool = field(
         default=False,
@@ -41,7 +32,7 @@ class ModelArguments:
     )
     token: Optional[str] = field(
         default=None,
-        metadata={"help": "HF token to access to private models, e.g., meta-llama"},
+        metadata={"help": "HF token to access private models, e.g., meta-llama"},
     )
     adapter_name_or_path: Optional[str] = field(
         default=None,
@@ -53,18 +44,13 @@ class ModelArguments:
     )
     ckpt_dir: Optional[str] = field(default=None, metadata={"help": "checkpoint dir for inference."})
 
+
 @dataclass
 class DataArguments:
-    data_name: str = field(
-        default=None, metadata={"help": "Path to the training data."}
-    )
-    debug_data: bool = field(
-        default=False,
-        metadata={
-            "help": "Enable debug dataset to quickly verify the training process"
-        },
-    )
+    data_name: str = field(default=None, metadata={"help": "Path to the training data."})
+    debug_data: bool = field(default=False, metadata={"help": "Enable debug dataset to quickly verify training"})
     batch_size: int = field(default=1, metadata={"help": "batch size during inference"})
+
 
 @dataclass
 class TrainingArguments(transformers.TrainingArguments):
@@ -72,40 +58,36 @@ class TrainingArguments(transformers.TrainingArguments):
     optim: str = field(default="adamw_torch")
     model_max_length: int = field(
         default=28000,
-        metadata={
-            "help": "Maximum sequence length. Sequences will be right padded (and possibly truncated)."
-        },
+        metadata={"help": "Maximum sequence length. Sequences will be right padded (and possibly truncated)."},
     )
     restore_from: str = field(
         default="",
-        metadata={
-            "help": "The checkpoint that should be restored from for fine-tuning"
-        },
+        metadata={"help": "The checkpoint that should be restored from for fine-tuning"},
     )
-    per_device_train_batch_size: int = field(
-        default=1,
+    per_device_train_batch_size: int = field(default=1)
+    per_device_eval_batch_size: int = field(default=1)
+    expt_name: str = field(default="default", metadata={"help": "Experiment name"})
+    icot_train_path: str = field(
+        default="/users/k24020023/efficient_cot/icae/code/coconut/icot_gsm8k/train.txt",
+        metadata={"help": "The training data path"},
     )
-    per_device_eval_batch_size: int = field(
-        default=1,
-    )
-    expt_name: str = field(
-        default="default",
-        metadata={"help": "Experiment name"},
-    )
-    icot_train_path: str = field(default="/users/k24020023/efficient_cot/icae/code/coconut/icot_gsm8k/train.txt", metadata={"help":"The training data path"})
     num_latent: int = field(default=5, metadata={"help": "The number of latent for training or inference."})
     use_lora: bool = field(default=True, metadata={"help": "Use lora or not."})
     greedy: bool = field(default=False, metadata={"help": "Greedy decoding during inference."})
     exp_mode: bool = field(default=False, metadata={"help": "Use partial number of data. for debugging."})
-    exp_data_num: int = field(default=10000, metadata={"help": "The number of data used in exp mode"}) 
-    use_prj: bool = field(default=False, metadata={"help": "Use a prj module after the llm for latent generation."}) 
+    exp_data_num: int = field(default=10000, metadata={"help": "The number of data used in exp mode"})
+    use_prj: bool = field(default=False, metadata={"help": "Use a prj module after the llm for latent generation."})
     prj_dim: int = field(default=2048, metadata={"help": "The hidden dim of the projection module."})
     prj_dropout: float = field(default=0.0, metadata={"help": "Dropout ratio of the projection module."})
     prj_no_ln: bool = field(default=False, metadata={"help": "Remove the Layer Norm layer for the projection module."})
-    distill_loss_div_std: bool = field(default=False, metadata={"help": "Divide the distillation loss by a std for normallisation."})
-    distill_loss_type: str = field(default="smooth_l1", metadata={"help": "Specify the distillation loss. Use smoothL1 by default."})
+    distill_loss_div_std: bool = field(
+        default=False, metadata={"help": "Divide the distillation loss by a std for normalisation."}
+    )
+    distill_loss_type: str = field(
+        default="smooth_l1", metadata={"help": "Specify the distillation loss. Use smoothL1 by default."}
+    )
     distill_loss_factor: float = field(default=1.0, metadata={"help": "A multiplier of the distillation loss."})
-    ref_loss_factor: float = field(default=1.0, metadata={"help": "A multiplier of the distillation loss."})
+    ref_loss_factor: float = field(default=1.0, metadata={"help": "A multiplier of the teacher CE loss."})
     inf_latent_iterations: int = field(default=1, metadata={"help": ""})
     inf_num_iterations: int = field(default=5, metadata={"help": "Run multiple times during inference"})
     remove_eos: bool = field(default=False, metadata={"help": "Do not add <eos> as a delimiter to split QA."})
@@ -116,22 +98,34 @@ class TrainingArguments(transformers.TrainingArguments):
     print_loss: bool = field(default=False)
     max_token_num: int = field(default=1000, metadata={"help": "Limit the longest data to avoid OOM."})
     # CSD: per-step probe alignment
-    use_probe: bool = field(default=True, metadata={"help": "Add the per-step probe loss (student probes vs teacher <eost>)."})
+    use_probe: bool = field(
+        default=True, metadata={"help": "Add the per-step probe loss (student probes vs teacher <eost>)."}
+    )
     probe_loss_factor: float = field(default=1.0, metadata={"help": "A multiplier of the probe loss."})
-    probe_layer_weights: str = field(default="uniform", metadata={"help": "'uniform', 'linear', or a comma-separated list with one weight per hidden-state layer (13 for GPT-2)."})
-    mask_latent_pads: bool = field(default=True, metadata={"help": "Latents do not attend to the question's left padding (CODI: they do)."})
-    probe_prj: bool = field(default=False, metadata={"help": "Pass the student probe states through one Linear per layer (identity init) before comparing."})
+    probe_layer_weights: str = field(
+        default="uniform",
+        metadata={"help": "'uniform', 'linear', or a comma-separated list with one weight per hidden-state layer."},
+    )
+    mask_latent_pads: bool = field(
+        default=True, metadata={"help": "Latents do not attend to the question's left padding (CODI: they do)."}
+    )
+    probe_prj: bool = field(
+        default=False,
+        metadata={"help": "Pass the student probe states through one Linear per layer (identity init) before comparing."},
+    )
+    max_hours: float = field(
+        default=0, metadata={"help": "Stop and save a checkpoint after this many hours (0 = no limit)."}
+    )
 
-    max_hours: float = field(default=0, metadata={"help": "Stop and save a checkpoint after this many hours (0 = no limit)."})
 
 def make_layer_weights(spec: str, n_layers: int) -> torch.Tensor:
     """Fixed per-layer weights for the probe loss, normalised to sum to 1."""
     if spec == "uniform":
-        w = torch.ones(n_layers)                          # same as CODI's plain mean over layers
+        w = torch.ones(n_layers, dtype=torch.float32)
     elif spec == "linear":
-        w = torch.arange(1, n_layers + 1, dtype=torch.float)  # layer j gets weight j+1: higher layers count more
+        w = torch.arange(1, n_layers + 1, dtype=torch.float32)
     else:
-        w = torch.tensor([float(x) for x in spec.split(",")])  # explicit list
+        w = torch.tensor([float(x) for x in spec.split(",")], dtype=torch.float32)
         if len(w) != n_layers:
             raise ValueError(f"probe_layer_weights has {len(w)} values, the model has {n_layers} hidden-state layers")
     if (w < 0).any() or w.sum() <= 0:
@@ -139,68 +133,63 @@ def make_layer_weights(spec: str, n_layers: int) -> torch.Tensor:
     return w / w.sum()
 
 
-def print_trainable_parameters(model):
+def print_trainable_parameters(model: nn.Module):
     trainable_parameters = 0
     all_param = 0
     for _, param in model.named_parameters():
         all_param += param.numel()
         if param.requires_grad:
             trainable_parameters += param.numel()
-    print(
-        f"trainable params: {trainable_parameters} || all params: {all_param} || trainable%: {100 * trainable_parameters / all_param}"
-    )
-    # for name, param in model.named_parameters():
-    #     if param.requires_grad:
-    #         print(name, param.shape)
+    pct = 100.0 * trainable_parameters / all_param if all_param > 0 else 0.0
+    print(f"trainable params: {trainable_parameters} || all params: {all_param} || trainable%: {pct:.4f}")
 
 
-def freeze_model(model):
+def freeze_model(model: nn.Module):
     for _, param in model.named_parameters():
         param.requires_grad = False
 
-class CSD(torch.nn.Module):
-    def __init__(self, model_args, training_args, lora_config):
+
+class CSD(nn.Module):
+    def __init__(self, model_args: ModelArguments, training_args: TrainingArguments, lora_config=None):
         super().__init__()
         self.model_args = model_args
         self.training_args = training_args
         self.model_name = model_args.model_name_or_path
-        model_wrapper_class = AutoModelForCausalLM 
-        if model_args.full_precision:
-            self.codi = model_wrapper_class.from_pretrained(
-                    self.model_name,
-                    torch_dtype=(
-                        torch.float16 if training_args.bf16 is False else torch.bfloat16
-                    ),
-                    resume_download=True,
-                )
-        else:
-            self.codi = model_wrapper_class.from_pretrained(
-                    self.model_name,
-                    torch_dtype=(
-                        torch.float16 if training_args.bf16 is False else torch.bfloat16
-                    ),
-                    resume_download=True,
-                    quantization_config=transformers.BitsAndBytesConfig(
-                        load_in_4bit=True,
-                        bnb_4bit_compute_dtype=torch.bfloat16,
-                        bnb_4bit_use_double_quant=False,
-                        bnb_4bit_quant_type='nf4',
-                    )
-                )
 
+        # Keep fp32 master weights when HF Trainer AMP (--fp16 True) is enabled;
+        # otherwise fall back to bf16 or fp16 (legacy T4 behavior).
+        if training_args.bf16:
+            load_dtype = torch.bfloat16
+        elif training_args.fp16:
+            load_dtype = torch.float32
+        else:
+            load_dtype = torch.float16
+
+        load_kwargs = dict(
+            torch_dtype=load_dtype,
+            token=model_args.token,
+            cache_dir=training_args.cache_dir,
+        )
+        if not model_args.full_precision:
+            load_kwargs["quantization_config"] = transformers.BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_compute_dtype=torch.bfloat16 if training_args.bf16 else torch.float16,
+                bnb_4bit_use_double_quant=False,
+                bnb_4bit_quant_type="nf4",
+            )
+
+        self.codi = AutoModelForCausalLM.from_pretrained(self.model_name, **load_kwargs)
 
         ori_vocab_size = self.codi.config.vocab_size
         self.training = self.model_args.train
 
-        # special tokens to enclose the latent embeddings
+        # Special tokens to enclose the latent embeddings
         self.pad_token_id = ori_vocab_size
         self.bot_id = ori_vocab_size + 1
         self.eot_id = ori_vocab_size + 2
-        self.eost_id = ori_vocab_size + 3  # <eost>: end-of-step token, used only in the teacher sequence
+        self.eost_id = ori_vocab_size + 3  # <eost>: end-of-step token
 
-        self.codi.resize_token_embeddings(
-            ori_vocab_size + 4  # pad, bot, eot, eost
-        )  # dummy values for mem tokens
+        self.codi.resize_token_embeddings(ori_vocab_size + 4)
 
         self.dim = self.codi.config.hidden_size
         self.num_latent = training_args.num_latent
@@ -209,22 +198,26 @@ class CSD(torch.nn.Module):
         # CSD probes
         self.use_probe = training_args.use_probe
         self.probe_loss_factor = training_args.probe_loss_factor
-        n_hidden = self.codi.config.num_hidden_layers + 1   # embeddings + every block (13 for GPT-2)
-        self.register_buffer(                               # fixed weights, not saved in the checkpoint
-            "probe_layer_w", make_layer_weights(training_args.probe_layer_weights, n_hidden), persistent=False)
+        n_hidden = self.codi.config.num_hidden_layers + 1
+        self.register_buffer(
+            "probe_layer_w",
+            make_layer_weights(training_args.probe_layer_weights, n_hidden),
+            persistent=False,
+        )
         self.probe_prj = None
         if training_args.probe_prj:
-            self.probe_prj = nn.ModuleList([nn.Linear(self.dim, self.dim) for _ in range(n_hidden)])  # one per layer
+            self.probe_prj = nn.ModuleList([nn.Linear(self.dim, self.dim) for _ in range(n_hidden)])
             for lin in self.probe_prj:
-                nn.init.eye_(lin.weight)   # identity: starts exactly like "no projection"
+                nn.init.eye_(lin.weight)
                 nn.init.zeros_(lin.bias)
-        self.tokenizer = AutoTokenizer.from_pretrained(self.model_name, use_fast=False)
 
         # LoRA
         if training_args.use_lora:
+            if lora_config is None:
+                raise ValueError("use_lora=True requires a valid lora_config.")
             self.codi = get_peft_model(self.codi, lora_config)
 
-        # Projection Layer
+        # Projection layer
         self.use_prj = training_args.use_prj
         self.prj_no_ln = training_args.prj_no_ln
         if training_args.use_prj:
@@ -236,120 +229,130 @@ class CSD(torch.nn.Module):
             )
             if not self.prj_no_ln:
                 self.prj.add_module("ln", nn.LayerNorm(self.dim))
-                
+
         # Losses
         self.ref_loss_factor = training_args.ref_loss_factor
+        self.loss_fct = nn.CrossEntropyLoss(ignore_index=-100)
 
-        # Cross Entropy Loss
-        self.loss_fct = nn.CrossEntropyLoss(ignore_index=-100) 
-        
-        # Distillation Loss
         self.distill_loss_div_std = training_args.distill_loss_div_std
         self.distill_loss_type = training_args.distill_loss_type
         self.distill_loss_factor = training_args.distill_loss_factor
-        if self.distill_loss_type == "smooth_l1":
-            self.distill_loss_fct = nn.SmoothL1Loss()
-        elif self.distill_loss_type == "l2":
-            self.distill_loss_fct = nn.MSELoss()
-        else:
-            raise NotImplementedError
+        if self.distill_loss_type not in ("smooth_l1", "l2"):
+            raise NotImplementedError(f"Unsupported distill_loss_type: {self.distill_loss_type}")
 
-        # general 
         self.fix_attn_mask = training_args.fix_attn_mask
-
-        if self.tokenizer.pad_token_id is None:
-            self.tokenizer.add_special_tokens({'pad_token': '[PAD]'})
-            self.tokenizer.pad_token_id = self.pad_token_id
 
         if self.training:
             self.init()
 
-    def get_embd(self, model, model_name):
-        try:
-            if "pythia" in model_name:
-                return model.get_base_model().gpt_neox.embed_in
-            elif "gpt2" in model_name:
-                try:
-                    return model.get_base_model().transformer.wte
-                except Exception: # no lora
-                    return model.transformer.wte
-            else:
-                try:
-                    return model.get_base_model().model.embed_tokens
-                except Exception: # no lora
-                    return model.model.embed_tokens
-        except AttributeError:
-            if "pythia" in model_name:
-                return model.gpt_neox.embed_in
-            raise NotImplementedError
+    @property
+    def _base_lm(self):
+        return self.codi.get_base_model() if hasattr(self.codi, "get_base_model") else self.codi
+
+    @property
+    def backbone(self):
+        # Transformer body (e.g. GPT2Model / LlamaModel) with LoRA active; skips lm_head
+        return self._base_lm.base_model
+
+    @property
+    def embd(self):
+        return self._base_lm.get_input_embeddings()
+
+    def get_embd(self, model=None, model_name=None):
+        """Backward-compatible helper."""
+        if model is None:
+            return self.embd
+        base = model.get_base_model() if hasattr(model, "get_base_model") else model
+        return base.get_input_embeddings()
 
     def init(self):
         print_trainable_parameters(self)
-        if (
-            self.training_args.restore_from is not None
-            and self.training_args.restore_from != ""
-        ):
-            print(
-                f"Loading from the pretrained checkpoint: {self.training_args.restore_from}..."
-            )
+        if self.training_args.restore_from:
+            print(f"Loading from the pretrained checkpoint: {self.training_args.restore_from}...")
             state_dict = load_file(self.training_args.restore_from)
             self.load_state_dict(state_dict)
             print(f"Finished loading from {self.training_args.restore_from}")
 
     def probe_pass(self, past_key_values, encoder_attention_mask, enc_len):
-        """Run K = num_latent probe tokens on top of the cache [question (enc_len) | latents (num_latent)].
-
-        Probe k (0-based) reads <eost> and attends to: the real question tokens, latents 0..k, and itself.
-        Nothing attends to the probes: their keys/values are thrown away, and the cache passed in is a
-        tuple, which this call does not change.
-        Returns the hidden states of all layers, each [B, K, D].
-        """
+        """Run K = num_latent read-only probe tokens on top of [question | latents]."""
         B = encoder_attention_mask.size(0)
         K = self.num_latent
         dev = encoder_attention_mask.device
-        past_len = enc_len + self.num_latent                       # length of the cache we read from
+        past_len = enc_len + K
 
-        eost = torch.full((B, K), self.eost_id, dtype=torch.long, device=dev)
-        embds = self.get_embd(self.codi, self.model_name)(eost)    # [B, K, D], same input as the teacher's <eost>
+        eost_id = torch.tensor([[self.eost_id]], dtype=torch.long, device=dev)
+        embds = self.embd(eost_id).expand(B, K, -1)
 
-        k = torch.arange(K, device=dev)                            # probe index
-        allow = torch.zeros(B, K, past_len + K, dtype=torch.bool, device=dev)       # [B, query, key]
-        allow[:, :, :enc_len] = encoder_attention_mask.bool().unsqueeze(1)         # question, minus left padding
-        allow[:, :, enc_len:past_len] = (k.unsqueeze(0) <= k.unsqueeze(1)).unsqueeze(0)  # probe k sees latents 0..k
-        allow[:, k, past_len + k] = True                           # each probe sees itself, not the other probes
-        # HF expects a 4-D float mask: 0 = attend, very negative = blocked
-        mask = torch.zeros(allow.shape, dtype=embds.dtype, device=dev)
-        mask = mask.masked_fill(~allow, torch.finfo(embds.dtype).min).unsqueeze(1)  # [B, 1, K, past_len + K]
+        k = torch.arange(K, device=dev)
+        allow = torch.zeros(B, K, past_len + K, dtype=torch.bool, device=dev)
+        allow[:, :, :enc_len] = encoder_attention_mask.bool().unsqueeze(1)
+        allow[:, :, enc_len:past_len] = (k.unsqueeze(0) <= k.unsqueeze(1)).unsqueeze(0)
+        allow[:, k, past_len + k] = True
 
-        position_ids = (enc_len + 1 + k).unsqueeze(0).expand(B, -1)  # probe k sits right after latent k (at enc_len + k)
+        # Match mask dtype to active autocast or embedding dtype (required by SDPA)
+        mask_dtype = (
+            torch.get_autocast_dtype("cuda")
+            if dev.type == "cuda" and torch.is_autocast_enabled("cuda")
+            else embds.dtype
+        )
+        mask = torch.zeros(allow.shape, dtype=mask_dtype, device=dev)
+        mask.masked_fill_(~allow, torch.finfo(mask_dtype).min)
+        mask = mask.unsqueeze(1)  # [B, 1, K, past_len + K]
 
-        out = self.codi(inputs_embeds=embds, past_key_values=past_key_values, attention_mask=mask,
-                        position_ids=position_ids, use_cache=True, output_hidden_states=True)
+        position_ids = (enc_len + 1 + k).unsqueeze(0).expand(B, -1)
+
+        # Protect against in-place mutation if past_key_values is a DynamicCache
+        kv_for_probe = past_key_values
+        if Cache is not None and isinstance(past_key_values, Cache):
+            kv_for_probe = DynamicCache.from_legacy_cache(past_key_values.to_legacy_cache())
+
+        out = self.backbone(
+            inputs_embeds=embds,
+            past_key_values=kv_for_probe,
+            attention_mask=mask,
+            position_ids=position_ids,
+            use_cache=False,
+            output_hidden_states=True,
+        )
         return out.hidden_states
 
     def probe_loss(self, probe_hidden, ref_hidden, eost_positions, eost_mask):
-        """Weighted per-layer distance between probe k and the teacher's k-th <eost>, real steps only."""
-        S = eost_positions.size(1)                                 # steps in this batch (<= K)
-        if S == 0 or eost_mask.sum() == 0:
-            return probe_hidden[0].new_zeros((), dtype=torch.float)  # no steps: no probe loss
-        m = eost_mask.float()                                      # [B, S], 1 = real step
-        idx = eost_positions.unsqueeze(-1).expand(-1, -1, self.dim)  # [B, S, D] for gather
-        total = 0.0
-        for j, (h, r) in enumerate(zip(probe_hidden, ref_hidden)):
-            stu = h[:, :S].float()                                 # probe k <-> step k; [B, S, D]
-            if self.probe_prj is not None:
-                stu = self.probe_prj[j](stu)                       # optional per-layer projection
-            tea = r.gather(1, idx).float().detach()                # teacher <eost> states; [B, S, D], no gradient
-            if self.distill_loss_type == "smooth_l1":
-                d = F.smooth_l1_loss(stu, tea, reduction="none").mean(-1)  # [B, S]
-            else:
-                d = F.mse_loss(stu, tea, reduction="none").mean(-1)
-            d = (d * m).sum() / m.sum()                            # mean over real steps only
-            if self.distill_loss_div_std:                          # same normalisation as CODI's distill loss
-                std = tea[eost_mask.bool()].std()
-                d = d / std / std if self.distill_loss_type == "l2" else d / std
-            total = total + self.probe_layer_w[j] * d
-        return total
+        """Vectorized weighted per-layer distance between probe k and teacher's k-th <eost>."""
+        S = eost_positions.size(1)
+        if S == 0:
+            return probe_hidden[0].new_zeros((), dtype=torch.float32)
+
+        if self.probe_prj is not None:
+            stu = torch.stack(
+                [proj(h[:, :S].to(proj.weight.dtype)).float() for proj, h in zip(self.probe_prj, probe_hidden)],
+                dim=0,
+            )
+        else:
+            stu = torch.stack([h[:, :S] for h in probe_hidden], dim=0).float()
+
+        L = stu.size(0)
+        idx = eost_positions.view(1, -1, S, 1).expand(L, -1, -1, self.dim)
+        tea = torch.stack(ref_hidden, dim=0).detach().gather(2, idx).float()
+
+        if self.distill_loss_type == "smooth_l1":
+            d = F.smooth_l1_loss(stu, tea, reduction="none").mean(dim=-1)  # [L, B, S]
+        else:
+            d = F.mse_loss(stu, tea, reduction="none").mean(dim=-1)
+
+        m = eost_mask.float()  # [B, S]
+        denom = m.sum().clamp_min(1.0)
+        per_layer = (d * m.unsqueeze(0)).sum(dim=(1, 2)) / denom  # [L]
+
+        if self.distill_loss_div_std:
+            m_3d = m.view(1, -1, S, 1)
+            n_elem = (m.sum() * self.dim).clamp_min(2.0)
+            mean = (tea * m_3d).sum(dim=(1, 2, 3), keepdim=True) / n_elem
+            var = (((tea - mean) ** 2) * m_3d).sum(dim=(1, 2, 3)) / (n_elem - 1.0)
+            std = var.clamp_min(1e-12).sqrt()
+            per_layer = per_layer / (std * std if self.distill_loss_type == "l2" else std)
+
+        weights = self.probe_layer_w.to(dtype=per_layer.dtype, device=per_layer.device)
+        return (weights * per_layer).sum()
 
     def forward(
         self,
@@ -362,155 +365,144 @@ class CSD(torch.nn.Module):
         model_answer_position: Optional[torch.LongTensor] = None,
         ref_attention_mask: Optional[torch.LongTensor] = None,
         ref_labels: torch.LongTensor = None,
-        eost_positions: Optional[torch.LongTensor] = None,  # [B, S] <eost> indices in ref_input_ids (unused for now)
-        eost_mask: Optional[torch.LongTensor] = None,       # [B, S] 1 = real step, 0 = padding (unused for now)
+        eost_positions: Optional[torch.LongTensor] = None,
+        eost_mask: Optional[torch.LongTensor] = None,
         step: int = None,
-        step_ratio: float = None
+        step_ratio: float = None,
     ):
         if not self.fix_attn_mask:
             ref_attention_mask = None
-        
-        # Encode the question
-        past_key_values = None
-        outputs = self.codi(input_ids=encoder_input_ids, use_cache=True, output_hidden_states=True, past_key_values=past_key_values, attention_mask=encoder_attention_mask)
-        past_key_values = outputs.past_key_values
-        latent_embd = outputs.hidden_states[-1][:, -1, :].unsqueeze(1) # as the next input
+
+        B, enc_len = encoder_input_ids.shape
+        dev = encoder_input_ids.device
+
+        # 1. Encode question (backbone only: no lm_head, no all-layer hidden states)
+        enc_out = self.backbone(
+            input_ids=encoder_input_ids,
+            attention_mask=encoder_attention_mask,
+            use_cache=True,
+            output_hidden_states=False,
+        )
+        past_key_values = enc_out.past_key_values
+        latent_embd = enc_out.last_hidden_state[:, -1:, :]
         if self.use_prj:
             latent_embd = self.prj(latent_embd)
 
-        len_pred_loss = 0
-        dynamic_mask = None
-        if self.fix_attn_mask:
-            dynamic_mask = torch.ones((encoder_attention_mask.size(0), self.num_latent), device=ref_labels.device)
+        # 2. Single teacher forward pass (reused for ref CE + detached distill/probe targets)
+        ref_outputs = self.codi(
+            input_ids=ref_input_ids,
+            attention_mask=ref_attention_mask,
+            output_hidden_states=True,
+            use_cache=False,
+        )
 
-        # Iterate over the latent embeddings
-        distill_loss_total = 0
-        probe_loss = 0
-        ce_loss_total = 0
-
-        with torch.no_grad():
-            ref_outputs = self.codi(input_ids=ref_input_ids, output_hidden_states=True, attention_mask=ref_attention_mask)
-        ref_outputs_with_grad = self.codi(input_ids=ref_input_ids, output_hidden_states=True, attention_mask=ref_attention_mask) 
-        
-        # Formatting for deprecated exps
-        ref_outputs_list = [ref_outputs] 
-        ref_input_ids = [ref_input_ids] 
-
-        # Process the position tensor
-        # Normalise the position definition 
-        if "llama" in self.model_name.lower() or "qwen" in self.model_name.lower(): # there is one more token standing for " " 
+        # Normalize position definitions
+        if "llama" in self.model_name.lower() or "qwen" in self.model_name.lower():
             model_answer_position = model_answer_position + 1
             ref_answer_position = ref_answer_position + 1
-       
-        # For DEBUG: Print the probability of the teacher task to predict the correct answer
+
         if self.training_args.print_ref_model_stats:
-            for i, (ref_inputs, ref_outputs) in enumerate(zip(ref_input_ids, ref_outputs_list)):
-                # evalutae the reference model
-                if len(ref_outputs_list) > 1:
-                    pos = ref_answer_position[i]
-                else:
-                    pos = ref_answer_position
-                ref_probs = torch.nn.functional.softmax(ref_outputs.logits, dim=-1)
-                input_positions = (pos-1).unsqueeze(1).unsqueeze(1).expand(-1, -1, ref_probs.size(2))
-                ref_probs_at_positions = ref_probs.gather(1, input_positions)
-                probe_positions_positions = pos.unsqueeze(1)
-                probe_positions = ref_inputs.gather(1, probe_positions_positions).unsqueeze(1)
-                ref_probs_of_target = ref_probs_at_positions.gather(2, probe_positions)
-                print(f'stage{i}: mean of the prob of the target token: {ref_probs_of_target.mean()}')
-        
-        # the model answer position is the position of the eot token to predict the first token of the response
+            with torch.no_grad():
+                ref_probs = F.softmax(ref_outputs.logits.float(), dim=-1)
+                in_pos = (ref_answer_position - 1).view(-1, 1, 1).expand(-1, 1, ref_probs.size(-1))
+                probs_at_pos = ref_probs.gather(1, in_pos)
+                tgt = ref_input_ids.gather(1, ref_answer_position.unsqueeze(1)).unsqueeze(1)
+                print(f"stage0: mean of the prob of the target token: {probs_at_pos.gather(2, tgt).mean().item():.4f}")
+
         model_answer_position = model_answer_position - 1
-        ref_answer_position = ref_answer_position -1
-      
-        num_latent = self.num_latent
-        if self.num_latent != 0:
-            for i in range(num_latent):
-                # Implicit CoT generation
-                latent_mask = None                                   # CODI: no mask, so latents also attend to the left pads
-                if self.mask_latent_pads:
-                    latent_mask = torch.cat([encoder_attention_mask,  # question, 0 on left pads
-                                             torch.ones_like(encoder_attention_mask[:, :1]).expand(-1, i + 1)], dim=1)  # latents 0..i
-                outputs = self.codi(inputs_embeds=latent_embd, use_cache=True, output_hidden_states=True, past_key_values=past_key_values, attention_mask=latent_mask)
-                past_key_values = outputs.past_key_values
-                latent_embd = outputs.hidden_states[-1][:, -1, :].unsqueeze(1)
-                if self.use_prj:
-                    latent_embd = self.prj(latent_embd)
+        ref_answer_position = ref_answer_position - 1
 
-                # CSD: probe pass on [question | all latents], before the answer tokens are added
-                if i == num_latent - 1 and self.use_probe and eost_positions is not None:
-                    probe_hidden = self.probe_pass(past_key_values, encoder_attention_mask, encoder_input_ids.size(1))
-                    probe_loss = self.probe_loss(probe_hidden, ref_outputs_list[0].hidden_states, eost_positions, eost_mask)
+        # Pre-allocate full latent mask once to avoid torch.cat inside the loop
+        full_latent_mask = None
+        if self.mask_latent_pads and self.num_latent > 0:
+            full_latent_mask = torch.cat(
+                [encoder_attention_mask, torch.ones((B, self.num_latent), dtype=encoder_attention_mask.dtype, device=dev)],
+                dim=1,
+            )
 
-                # Calculate the distillation loss
-                if i == num_latent - 1: # the last latent embedding
-                    # Decode the final answer in natural language
-                    embds = self.get_embd(self.codi, self.model_name)(decoder_input_ids)
-                  
-                    if dynamic_mask is not None: # Prevent attending the paddings
-                        decoder_mask = torch.ones((embds.size(0), embds.size(1)), dtype=torch.bool).to(dynamic_mask)
-                        dynamic_mask = torch.cat((encoder_attention_mask, dynamic_mask, decoder_mask), dim=1)
-                        dynamic_mask = dynamic_mask.bool()
-                    # Student task's output
-                    outputs = self.codi(inputs_embeds=embds, use_cache=True, output_hidden_states=True, past_key_values=past_key_values, attention_mask=dynamic_mask) 
-                    # Teacher task's output
-                    ref_outputs = ref_outputs_list[0]
-                    
-                    distill_loss = 0
-                    # Calculate distillation loss between the teacher's logits and the student's logits for every layer
-                    for j, (out, ref_out) in enumerate(zip(outputs.hidden_states, ref_outputs.hidden_states)):
-                        ref_selected = ref_out.gather(1, ref_answer_position.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, ref_out.size(-1)))
-                        out_selected = out.gather(1, model_answer_position.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, out.size(-1)))
+        # 3. Implicit CoT generation loop (backbone only)
+        for i in range(self.num_latent):
+            latent_mask = full_latent_mask[:, : enc_len + i + 1] if full_latent_mask is not None else None
+            lat_out = self.backbone(
+                inputs_embeds=latent_embd,
+                past_key_values=past_key_values,
+                attention_mask=latent_mask,
+                use_cache=True,
+                output_hidden_states=False,
+            )
+            past_key_values = lat_out.past_key_values
+            latent_embd = lat_out.last_hidden_state[:, -1:, :]
+            if self.use_prj:
+                latent_embd = self.prj(latent_embd)
 
-                        distill_loss_tmp = self.distill_loss_fct(out_selected, ref_selected.detach())
-                        
-                        if self.distill_loss_div_std:
-                            if self.distill_loss_type == 'l2':
-                                distill_loss_tmp /= ref_selected.std()
-                            distill_loss_tmp /= ref_selected.std()
-                        distill_loss += distill_loss_tmp
-                    
-                    distill_loss /= len(outputs.hidden_states)
-                    
+        zero = ref_outputs.logits.new_zeros((), dtype=torch.float32)
+        probe_loss = zero
+        ce_loss = zero
+        distill_loss = zero
 
-                    distill_loss_total += distill_loss
+        # 4. CSD probe pass & loss
+        if self.num_latent > 0 and self.use_probe and eost_positions is not None:
+            probe_hidden = self.probe_pass(past_key_values, encoder_attention_mask, enc_len)
+            probe_loss = self.probe_loss(probe_hidden, ref_outputs.hidden_states, eost_positions, eost_mask)
+            probe_loss = probe_loss * self.probe_loss_factor
 
-                    # Calculate the CE loss for the student task
-                    if i == num_latent - 1:
-                        logits = outputs.logits
-                        effective_logits = logits[:, :-1, :]
-                        effective_logits = effective_logits.reshape(-1, logits.size(-1))
-                        target_ids = labels[:, 1:].reshape(-1)                        
-                        ce_loss = self.loss_fct(effective_logits, target_ids)
-                        ce_loss_total += ce_loss
+        # 5. Student decoder pass + vectorized CODI distillation & CE losses
+        if self.num_latent > 0:
+            dec_embds = self.embd(decoder_input_ids)
+            dec_mask = None
+            if self.fix_attn_mask or self.mask_latent_pads:
+                dec_ones = torch.ones(
+                    (B, self.num_latent + dec_embds.size(1)),
+                    dtype=encoder_attention_mask.dtype,
+                    device=dev,
+                )
+                dec_mask = torch.cat([encoder_attention_mask, dec_ones], dim=1)
 
-        # Calculate the CE loss for the teacher task
-        ref_ce_loss = 0
-        ref_logits = ref_outputs_with_grad.logits
-        effective_ref_logits = ref_logits[:, :-1, :]
-        effective_ref_logits = effective_ref_logits.reshape(-1, ref_logits.size(-1))
-        ref_target_ids = ref_labels[:, 1:].reshape(-1)
-        ref_ce_loss = self.loss_fct(effective_ref_logits, ref_target_ids)
-        ref_ce_loss *= self.ref_loss_factor 
+            dec_out = self.codi(
+                inputs_embeds=dec_embds,
+                past_key_values=past_key_values,
+                attention_mask=dec_mask,
+                use_cache=False,
+                output_hidden_states=True,
+            )
 
-        # Weigh the distillation loss
-        distill_loss *= self.distill_loss_factor
-        distill_loss_total *= self.distill_loss_factor
+            L = len(dec_out.hidden_states)
+            ref_idx = ref_answer_position.view(1, -1, 1, 1).expand(L, -1, 1, self.dim)
+            stu_idx = model_answer_position.view(1, -1, 1, 1).expand(L, -1, 1, self.dim)
+            ref_sel = torch.stack(ref_outputs.hidden_states, dim=0).detach().gather(2, ref_idx).float()
+            stu_sel = torch.stack(dec_out.hidden_states, dim=0).gather(2, stu_idx).float()
 
+            if self.distill_loss_type == "smooth_l1":
+                per_layer = F.smooth_l1_loss(stu_sel, ref_sel, reduction="none").mean(dim=(1, 2, 3))
+            else:
+                per_layer = F.mse_loss(stu_sel, ref_sel, reduction="none").mean(dim=(1, 2, 3))
 
-        probe_loss = probe_loss * self.probe_loss_factor
+            if self.distill_loss_div_std:
+                std = ref_sel.std(dim=(1, 2, 3)).clamp_min(1e-6)
+                per_layer = per_layer / (std * std if self.distill_loss_type == "l2" else std)
 
+            distill_loss = per_layer.mean() * self.distill_loss_factor
 
-        loss = ce_loss_total + distill_loss_total + ref_ce_loss + probe_loss
-        
-        if ce_loss_total != 0:
-            ce_loss_total = ce_loss_total.detach().item()
-        if distill_loss_total != 0:
-            distill_loss_total = distill_loss_total.detach().item()
-        if ref_ce_loss != 0:
-            ref_ce_loss = ref_ce_loss.detach().item()
-        if torch.is_tensor(probe_loss):
-            probe_loss = probe_loss.detach().item()
+            logits = dec_out.logits
+            ce_loss = self.loss_fct(
+                logits[:, :-1, :].reshape(-1, logits.size(-1)),
+                labels[:, 1:].reshape(-1),
+            )
 
-        return {"loss": loss, "logits": logits, "ce_loss": ce_loss_total, "distill_loss": distill_loss_total, "ref_ce_loss": ref_ce_loss, "probe_loss": probe_loss}
+        # 6. Teacher CE loss
+        ref_logits = ref_outputs.logits
+        ref_ce_loss = self.loss_fct(
+            ref_logits[:, :-1, :].reshape(-1, ref_logits.size(-1)),
+            ref_labels[:, 1:].reshape(-1),
+        ) * self.ref_loss_factor
 
+        loss = ce_loss + distill_loss + ref_ce_loss + probe_loss
 
+        # Return tensors only (required for multi-GPU DataParallel.gather)
+        return {
+            "loss": loss,
+            "ce_loss": ce_loss.detach(),
+            "distill_loss": distill_loss.detach(),
+            "ref_ce_loss": ref_ce_loss.detach(),
+            "probe_loss": probe_loss.detach(),
+        }

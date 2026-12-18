@@ -302,16 +302,22 @@ class CSD(nn.Module):
         position_ids = (enc_len + 1 + k).unsqueeze(0).expand(B, -1)
 
         # Protect against in-place mutation if past_key_values is a DynamicCache
-        kv_for_probe = past_key_values
-        if Cache is not None and isinstance(past_key_values, Cache):
-            kv_for_probe = DynamicCache.from_legacy_cache(past_key_values.to_legacy_cache())
+        if DynamicCache is not None:
+            if Cache is not None and isinstance(past_key_values, Cache):
+                kv_for_probe = DynamicCache.from_legacy_cache(past_key_values.to_legacy_cache())
+            elif isinstance(past_key_values, tuple):
+                kv_for_probe = DynamicCache.from_legacy_cache(past_key_values)
+            else:
+                kv_for_probe = past_key_values
+        else:
+            kv_for_probe = past_key_values
 
         out = self.backbone(
             inputs_embeds=embds,
             past_key_values=kv_for_probe,
             attention_mask=mask,
             position_ids=position_ids,
-            use_cache=False,
+            use_cache=True,
             output_hidden_states=True,
         )
         return out.hidden_states
@@ -380,6 +386,7 @@ class CSD(nn.Module):
         enc_out = self.backbone(
             input_ids=encoder_input_ids,
             attention_mask=encoder_attention_mask,
+            past_key_values=DynamicCache() if DynamicCache is not None else None,
             use_cache=True,
             output_hidden_states=False,
         )
@@ -462,7 +469,7 @@ class CSD(nn.Module):
                 inputs_embeds=dec_embds,
                 past_key_values=past_key_values,
                 attention_mask=dec_mask,
-                use_cache=False,
+                use_cache=True,
                 output_hidden_states=True,
             )
 

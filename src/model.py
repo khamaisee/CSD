@@ -113,7 +113,7 @@ class TrainingArguments(transformers.TrainingArguments):
     include_last_cot: bool = field(default=False, metadata={"help": "Include the last CoT step in the training data."})
     fix_attn_mask: bool = field(default=False, metadata={"help": "Correct a bug about attention mask."})
     log_full: bool = field(default=False, metadata={"help": "Log all losses."})
-    print_loss: bool = field(default=True)
+    print_loss: bool = field(default=False)
     max_token_num: int = field(default=1000, metadata={"help": "Limit the longest data to avoid OOM."})
     # CSD: per-step probe alignment
     use_probe: bool = field(default=True, metadata={"help": "Add the per-step probe loss (student probes vs teacher <eost>)."})
@@ -121,6 +121,8 @@ class TrainingArguments(transformers.TrainingArguments):
     probe_layer_weights: str = field(default="uniform", metadata={"help": "'uniform', 'linear', or a comma-separated list with one weight per hidden-state layer (13 for GPT-2)."})
     mask_latent_pads: bool = field(default=True, metadata={"help": "Latents do not attend to the question's left padding (CODI: they do)."})
     probe_prj: bool = field(default=False, metadata={"help": "Pass the student probe states through one Linear per layer (identity init) before comparing."})
+
+    max_hours: float = field(default=0, metadata={"help": "Stop and save a checkpoint after this many hours (0 = no limit)."})
 
 def make_layer_weights(spec: str, n_layers: int) -> torch.Tensor:
     """Fixed per-layer weights for the probe loss, normalised to sum to 1."""
@@ -236,7 +238,6 @@ class CSD(torch.nn.Module):
                 self.prj.add_module("ln", nn.LayerNorm(self.dim))
                 
         # Losses
-        self.print_loss = training_args.print_loss
         self.ref_loss_factor = training_args.ref_loss_factor
 
         # Cross Entropy Loss
@@ -470,8 +471,6 @@ class CSD(torch.nn.Module):
                     
                     distill_loss /= len(outputs.hidden_states)
                     
-                    if self.print_loss:
-                        print(f'latent{i}: distill_loss={distill_loss}')
 
                     distill_loss_total += distill_loss
 
@@ -497,12 +496,9 @@ class CSD(torch.nn.Module):
         distill_loss *= self.distill_loss_factor
         distill_loss_total *= self.distill_loss_factor
 
-        if self.print_loss:
-            print(f'loss={ce_loss+distill_loss}, ce_loss={ce_loss}, distill_loss={distill_loss}, ce_loss_total={ce_loss_total}, distill_loss_total={distill_loss_total}, ref_ce_loss={ref_ce_loss}')
 
         probe_loss = probe_loss * self.probe_loss_factor
-        if self.print_loss and self.use_probe:
-            print(f'probe_loss={probe_loss}')
+
 
         loss = ce_loss_total + distill_loss_total + ref_ce_loss + probe_loss
         

@@ -16,6 +16,8 @@ from math import ceil
 from peft import PeftModel, LoraConfig, TaskType, get_peft_model
 from datasets import load_dataset
 from functools import partial
+import time
+from transformers import TrainerCallback
 
 from src.model import (
     CSD,
@@ -59,6 +61,15 @@ class CustomTrainer(Trainer):
         if self.state.global_step is not None:
             for k, v in logs.items():
                 super().log({k: v})
+
+class TimeLimitCallback(TrainerCallback):
+    def __init__(self, max_hours):
+        self.deadline = time.time() + max_hours * 3600      # when to stop
+    def on_step_end(self, args, state, control, **kwargs):
+        if time.time() > self.deadline:
+            control.should_save = True                      # write a checkpoint now
+            control.should_training_stop = True             # then end training cleanly
+        return control
 
 def _tokenize_fn(strings: Sequence[str], tokenizer: transformers.PreTrainedTokenizer) -> Dict:
     """Tokenize a list of strings."""
@@ -358,8 +369,9 @@ def train():
     )
 
     data_module = make_supervised_data_module(tokenizer=tokenizer, data_args=data_args)
-    trainer = CustomTrainer(model=model, tokenizer=tokenizer, args=training_args, **data_module)
-    trainer.train()
+    callbacks = [TimeLimitCallback(training_args.max_hours)] if training_args.max_hours > 0 else []
+    trainer = CustomTrainer(model=model, tokenizer=tokenizer, args=training_args, callbacks=callbacks, **data_module)
+    trainer.train(resume_from_checkpoint=training_args.resume_from_checkpoint)   # None = start fresh
 
     trainer.save_state()
     trainer.save_model(output_dir=training_args.output_dir)

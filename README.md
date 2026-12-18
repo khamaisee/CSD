@@ -24,6 +24,8 @@ The loss is the sum of:
 
 ### What CSD adds
 
+![CSD overview](assets/csd_overview.png)
+
 **Teacher side.** The token `<eost>` ("end of step") is inserted after every reasoning step:
 
 ```

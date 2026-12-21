@@ -168,8 +168,7 @@ Find the exact checkpoint folder with `find outputs -name "pytorch_model.bin"`. 
 
 | Run | Data | Epochs | GSM8K accuracy |
 |---|---|---|---|
-| CODI baseline (GPT-2, lr 3e-4, batch 16) | 20k examples | 3 | 2.12% |
-| CSD (same settings) | 20k examples | 3 | pending |
+| CSD (GPT-2, lr 3e-4, batch 16) | 385k examples | 3 |6.14% |
 
 The prototype is far below the paper's setup (40 epochs on all ~385k examples, lr 3e-3, batch 128, projection on), so these numbers are only for comparing CODI and CSD under the same small budget.
 
